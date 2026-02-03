@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -117,7 +118,7 @@ func main() {
 				time.Sleep(5 * time.Second)
 				return
 			}
-			go handleJob(ctx, ch, d, humanizerClient, blobClient, resultsExchange)
+			go handleJob(ctx, ch, d, humanizerClient, blobClient, resultsExchange, humanizerServiceURL)
 		}
 	}
 }
@@ -131,7 +132,7 @@ type JobCommand struct {
 }
 
 func handleJob(ctx context.Context, ch *amqp.Channel, d amqp.Delivery,
-	humanizerClient *humanizer.Client, blobClient blob.Client, resultsExchange string) {
+	humanizerClient *humanizer.Client, blobClient blob.Client, resultsExchange string, humanizerServiceURL string) {
 	var cmd JobCommand
 	if err := json.Unmarshal(d.Body, &cmd); err != nil {
 		slog.Error("unmarshal job command failed", "error", err, "body", string(d.Body))
@@ -159,49 +160,63 @@ func handleJob(ctx context.Context, ch *amqp.Channel, d amqp.Delivery,
 		return
 	}
 
-	// Get file data from payload (base64 encoded)
-	fileData, ok := payloadMap["file_data"].(string)
-	if !ok {
-		slog.Error("no file_data in payload", "job_id", cmd.JobID)
-		errMsg := "file_data (base64) required in payload"
-		publishResult(ch, resultsExchange, cmd.JobID, cmd.Type, cmd.CorrelationID, "FAILED", nil, &errMsg)
-		_ = d.Ack(false)
-		return
+	// Get file URL from payload
+	fileURL, ok := payloadMap["file_url"].(string)
+	if !ok || fileURL == "" {
+		// Fallback to file_data for backward compatibility
+		if fileData, ok := payloadMap["file_data"].(string); ok && fileData != "" {
+			slog.Warn("file_data is deprecated, use file_url instead", "job_id", cmd.JobID)
+			// Decode base64 and upload to blob first
+			decoded, err := base64.StdEncoding.DecodeString(fileData)
+			if err != nil {
+				slog.Error("base64 decode failed", "job_id", cmd.JobID, "error", err)
+				errMsg := fmt.Sprintf("invalid base64 file data: %v", err)
+				publishResult(ch, resultsExchange, cmd.JobID, cmd.Type, cmd.CorrelationID, "FAILED", nil, &errMsg)
+				_ = d.Ack(false)
+				return
+			}
+			// Save to temp file and upload
+			tmpFile, err := os.CreateTemp("", "humanizer-input-*.docx")
+			if err != nil {
+				slog.Error("create temp file failed", "job_id", cmd.JobID, "error", err)
+				errMsg := fmt.Sprintf("create temp file failed: %v", err)
+				publishResult(ch, resultsExchange, cmd.JobID, cmd.Type, cmd.CorrelationID, "FAILED", nil, &errMsg)
+				_ = d.Ack(false)
+				return
+			}
+			tmpFile.Write(decoded)
+			tmpFile.Close()
+			fileURL, err = blobClient.Upload(ctx, cmd.JobID+"-input", tmpFile.Name())
+			os.Remove(tmpFile.Name())
+			if err != nil {
+				slog.Error("upload input file failed", "job_id", cmd.JobID, "error", err)
+				errMsg := fmt.Sprintf("upload input file failed: %v", err)
+				publishResult(ch, resultsExchange, cmd.JobID, cmd.Type, cmd.CorrelationID, "FAILED", nil, &errMsg)
+				_ = d.Ack(false)
+				return
+			}
+		} else {
+			slog.Error("file_url not found in payload", "job_id", cmd.JobID)
+			errMsg := "file_url required in payload"
+			publishResult(ch, resultsExchange, cmd.JobID, cmd.Type, cmd.CorrelationID, "FAILED", nil, &errMsg)
+			_ = d.Ack(false)
+			return
+		}
 	}
 
-	// Decode base64 and save to temp file
-	decoded, err := base64.StdEncoding.DecodeString(fileData)
-	if err != nil {
-		slog.Error("base64 decode failed", "job_id", cmd.JobID, "error", err)
-		errMsg := fmt.Sprintf("invalid base64 file data: %v", err)
-		publishResult(ch, resultsExchange, cmd.JobID, cmd.Type, cmd.CorrelationID, "FAILED", nil, &errMsg)
-		_ = d.Ack(false)
-		return
-	}
+	// Call humanizer service with blob URL (service will download and upload directly)
+	// Create a context with 2 hour timeout for massive files (100-500MB)
+	humanizeCtx, humanizeCancel := context.WithTimeout(ctx, 2*time.Hour)
+	defer humanizeCancel()
 
-	tmpFile, err := os.CreateTemp("", "humanizer-input-*.docx")
-	if err != nil {
-		slog.Error("create temp file failed", "job_id", cmd.JobID, "error", err)
-		errMsg := fmt.Sprintf("create temp file failed: %v", err)
-		publishResult(ch, resultsExchange, cmd.JobID, cmd.Type, cmd.CorrelationID, "FAILED", nil, &errMsg)
-		_ = d.Ack(false)
-		return
-	}
-	filePath := tmpFile.Name()
-	defer os.Remove(filePath)
+	// Start progress polling in background
+	progressCtx, progressCancel := context.WithCancel(humanizeCtx)
+	defer progressCancel()
+	go pollAndPublishProgress(progressCtx, ch, resultsExchange, cmd.JobID, cmd.Type, cmd.CorrelationID, humanizerServiceURL)
 
-	_, err = tmpFile.Write(decoded)
-	tmpFile.Close()
-	if err != nil {
-		slog.Error("write temp file failed", "job_id", cmd.JobID, "error", err)
-		errMsg := fmt.Sprintf("write temp file failed: %v", err)
-		publishResult(ch, resultsExchange, cmd.JobID, cmd.Type, cmd.CorrelationID, "FAILED", nil, &errMsg)
-		_ = d.Ack(false)
-		return
-	}
-
-	// Call humanizer service
-	humanizedPath, result, err := humanizerClient.Humanize(ctx, filePath)
+	resultBlobURL, result, err := humanizerClient.Humanize(humanizeCtx, fileURL, cmd.JobID)
+	progressCancel() // Stop progress polling
+	
 	if err != nil {
 		slog.Error("humanization failed", "job_id", cmd.JobID, "error", err)
 		errMsg := err.Error()
@@ -209,16 +224,17 @@ func handleJob(ctx context.Context, ch *amqp.Channel, d amqp.Delivery,
 		_ = d.Ack(false)
 		return
 	}
-	defer os.Remove(humanizedPath)
 
-	// Upload to blob storage
-	downloadURL, err := blobClient.Upload(ctx, cmd.JobID, humanizedPath)
-	if err != nil {
-		slog.Error("upload failed", "job_id", cmd.JobID, "error", err)
-		errMsg := fmt.Sprintf("upload failed: %v", err)
-		publishResult(ch, resultsExchange, cmd.JobID, cmd.Type, cmd.CorrelationID, "FAILED", nil, &errMsg)
-		_ = d.Ack(false)
-		return
+	// Use the result blob URL from the service
+	downloadURL := resultBlobURL
+
+	// Clean up original uploaded file if it was from blob storage
+	if fileURL, ok := payloadMap["file_url"].(string); ok && fileURL != "" {
+		// Extract blob path from URL for cleanup
+		// Note: We can't delete from external URLs, but we can log it for manual cleanup
+		// In production, you might want to add a cleanup job or use blob lifecycle policies
+		slog.Info("original file uploaded from blob storage", "job_id", cmd.JobID, "file_url", fileURL)
+		// TODO: Add cleanup logic if needed (requires blob storage client with delete permissions)
 	}
 
 	// Publish success result
@@ -231,6 +247,118 @@ func handleJob(ctx context.Context, ch *amqp.Channel, d amqp.Delivery,
 	publishResult(ch, resultsExchange, cmd.JobID, cmd.Type, cmd.CorrelationID, "COMPLETED", resultJSON, nil)
 	_ = d.Ack(false)
 	slog.Info("job completed", "job_id", cmd.JobID, "download_url", downloadURL)
+}
+
+func pollAndPublishProgress(ctx context.Context, ch *amqp.Channel, exchange, jobID, jobType, correlationID, humanizerURL string) {
+	// Poll progress every 2 seconds
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	
+	lastProgress := -1
+	consecutiveErrors := 0
+	maxConsecutiveErrors := 10 // Allow up to 20 seconds of errors before giving up
+	
+	// Create HTTP client with timeout
+	httpClient := &http.Client{
+		Timeout: 5 * time.Second,
+	}
+	
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			// Fetch progress from humanizer service
+			progressURL := fmt.Sprintf("%s/humanize/%s/progress", humanizerURL, jobID)
+			req, err := http.NewRequestWithContext(ctx, "GET", progressURL, nil)
+			if err != nil {
+				consecutiveErrors++
+				if consecutiveErrors >= maxConsecutiveErrors {
+					slog.Warn("too many consecutive errors creating request, stopping progress polling", "job_id", jobID, "errors", consecutiveErrors)
+					return
+				}
+				continue
+			}
+			
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				consecutiveErrors++
+				// Log error but continue polling (service might be restarting)
+				if consecutiveErrors%5 == 0 {
+					slog.Debug("progress fetch error (will retry)", "job_id", jobID, "error", err, "consecutive_errors", consecutiveErrors)
+				}
+				if consecutiveErrors >= maxConsecutiveErrors {
+					slog.Warn("too many consecutive errors fetching progress, stopping progress polling", "job_id", jobID, "errors", consecutiveErrors)
+					return
+				}
+				continue
+			}
+			
+			// Reset error counter on success
+			consecutiveErrors = 0
+			
+			if resp.StatusCode == 200 {
+				var progressData struct {
+					Progress       int    `json:"progress"`
+					Status         string `json:"status"`
+					CurrentSection string `json:"current_section"`
+				}
+				if err := json.NewDecoder(resp.Body).Decode(&progressData); err == nil {
+					resp.Body.Close()
+					
+					// Only publish if progress changed
+					if progressData.Progress != lastProgress {
+						publishProgress(ch, exchange, jobID, jobType, correlationID, progressData.Progress, progressData.CurrentSection)
+						lastProgress = progressData.Progress
+					}
+					
+					// Stop polling if completed or failed
+					if progressData.Status == "completed" || progressData.Status == "failed" {
+						return
+					}
+				} else {
+					resp.Body.Close()
+					slog.Debug("failed to decode progress response", "job_id", jobID, "error", err)
+				}
+			} else if resp.StatusCode == 404 {
+				// Job not found - might be starting up, continue polling
+				resp.Body.Close()
+				slog.Debug("progress endpoint returned 404, job might not be initialized yet", "job_id", jobID)
+			} else {
+				// Other error status
+				resp.Body.Close()
+				slog.Debug("progress endpoint returned error status", "job_id", jobID, "status", resp.StatusCode)
+			}
+		}
+	}
+}
+
+func publishProgress(ch *amqp.Channel, exchange, jobID, jobType, correlationID string, progress int, currentSection string) {
+	routingKey := "progress." + jobType
+	event := map[string]interface{}{
+		"job_id":          jobID,
+		"type":             jobType,
+		"progress":         progress,
+		"current_section":  currentSection,
+		"correlation_id":   correlationID,
+	}
+	
+	body, err := json.Marshal(event)
+	if err != nil {
+		slog.Error("marshal progress event failed", "job_id", jobID, "error", err)
+		return
+	}
+	
+	err = ch.PublishWithContext(context.Background(), exchange, routingKey, false, false, amqp.Publishing{
+		ContentType:  "application/json",
+		Body:         body,
+		DeliveryMode: amqp.Persistent,
+	})
+	if err != nil {
+		slog.Error("publish progress failed", "job_id", jobID, "error", err)
+	} else {
+		slog.Debug("published progress", "job_id", jobID, "progress", progress)
+	}
 }
 
 func publishResult(ch *amqp.Channel, exchange, jobID, jobType, correlationID, status string, result []byte, errMsg *string) {
