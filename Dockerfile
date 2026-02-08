@@ -3,12 +3,10 @@ FROM golang:1.23-alpine AS builder
 
 WORKDIR /app
 
-# Copy go mod files
-COPY go.mod go.sum* ./
+# Copy humanizer-worker files (build context is ./services/)
+COPY humanizer-worker/go.mod humanizer-worker/go.sum* ./
 RUN go mod download
-
-# Copy source code
-COPY . .
+COPY humanizer-worker/ .
 
 # Build
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags='-w -s' -o worker ./cmd/worker
